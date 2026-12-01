@@ -331,19 +331,14 @@ void Hip::add_buddy (Hip_guard &hg, uint64 const system_mem_max,
                      uint64 &memory_allocated, bool close)
 {
     mword const mhv_end = reinterpret_cast<mword>(&LINK_E);
-    bool done = false;
 
     hg.for_each([&] (Hip_mem &m) {
-        if (done || (m.type != MEMORY_AVAIL))
+        if (m.type != MEMORY_AVAIL)
             return;
-
-        uint64 const memory_before = memory_allocated;
 
         /* find memory close behind hypervisor for close = true */
         if (!close || (m.addr <= mhv_end && mhv_end < m.addr + m.size))
             _add_buddy(hg, system_mem_max, memory_allocated, m);
-
-        done = (memory_before != memory_allocated);
     });
 }
 
@@ -356,88 +351,121 @@ void Hip::_add_buddy (Hip_guard &hg, uint64 const system_mem_max,
     uint64 region_start = mhv_end;
     uint64 region_end   = cmp.addr + cmp.size;
 
+    uint64 region_alt_start { };
+    uint64 region_alt_end   { };
+
     if (region_end <= region_start)
          return;
 
-    /* exclude all reserved memory part of region */
-    hg.for_each([&] (Hip_mem &m) {
-        uint64 m_end = m.addr + m.size;
+    uint64 const system_mem = kernel_target_size(system_mem_max);
 
-        if (m.type == Hip_mem::MB2_FB)
-            m_end = m.addr + m.aux * (m.size >> 40);
+    for (auto retry = 1u; retry > 0; retry --) {
 
-        if (m.type == MEMORY_AVAIL)
-            return;
-        if (m.addr >= region_end)
-            return;
-        if (m_end <= region_start)
+        if (memory_allocated >= system_mem)
             return;
 
-        if (region_start <= m.addr) {
-            uint64 const new_end  = min (region_end, m.addr);
-            uint64 const new_size = new_end - region_start;
-            if (region_end > m_end && region_end - m_end > new_size)
+        /* exclude all reserved memory part of region */
+        hg.for_each([&] (Hip_mem &m) {
+            uint64 m_end = m.addr + m.size;
+
+            if (m.type == Hip_mem::MB2_FB)
+                m_end = m.addr + m.aux * (m.size >> 40);
+
+            if (m.type == MEMORY_AVAIL)
+                return;
+            if (m.addr >= region_end)
+                return;
+            if (m_end <= region_start)
+                return;
+
+            if (region_start < m.addr &&
+                 m.addr - region_start >= system_mem - memory_allocated) {
+
+                if (!region_alt_start && region_end > m_end) {
+                    region_alt_start = m_end;
+                    region_alt_end   = region_end;
+                }
+
+                region_end = m.addr;
+
+                return;
+            }
+
+            if (region_start <= m.addr) {
+                uint64 const new_end  = min (region_end, m.addr);
+                uint64 const new_size = new_end - region_start;
+
+                if (region_end > m_end && region_end - m_end > new_size)
+                    region_start = m_end;
+                else
+                    region_end = new_end;
+            } else
+            if (region_start <= m_end)
                 region_start = m_end;
-            else
-                region_end = new_end;
-        } else
-        if (region_start <= m_end)
-            region_start = m_end;
-    });
+        });
 
-    /* align region_size and region_addr */
-    uint64 region_size = region_end - region_start;
+        /* align region_size and region_addr */
+        uint64 region_size = region_end - region_start;
 
-    uint64 const mem_log   = (sizeof(void *) == 4) ? 22 : 21;
-    uint64 const mask_size = 1ULL << mem_log;
-    uint64 const mask      = (mask_size) - 1;
+        uint64 const mem_log   = (sizeof(void *) == 4) ? 22 : 21;
+        uint64 const mask_size = 1ULL << mem_log;
+        uint64 const mask      = (mask_size) - 1;
 
-    if (region_start & mask) {
-        uint64 const add = mask_size - (region_start & mask);
-        if (region_size >= add) {
-            region_size  -= add;
-            region_start += add;
-        } else
-            region_size = 0;
-    }
-
-    mword const buddy_start = static_cast<mword>(region_start);
-
-    /* limit to virtual available memory */
-    mword const v_buddy = reinterpret_cast<mword>(&_mempool_e) + (buddy_start - mhv_end);
-    if (v_buddy >= BUDDY_V_MAX)
-        return;
-
-    if (v_buddy + region_size >= BUDDY_V_MAX)
-        region_size = (BUDDY_V_MAX - v_buddy);
-
-    uint64 system_mem = kernel_target_size(system_mem_max);
-    if (memory_allocated < system_mem)
-        system_mem -= memory_allocated;
-
-    uint64 const buddy_size = min(system_mem, region_size) & ~mask;
-    if (!buddy_size)
-        return;
-
-    hg.with_mem_desc([&](auto &mem) {
-
-        for (unsigned i = 0; i < (buddy_size / PAGE_SIZE); i++) {
-            Paddr const p_buddy = buddy_start + i * PAGE_SIZE;
-            Pd::kern.Space_mem::delreg(Pd::kern.quota, Pd::kern.mdb_cache, p_buddy);
-
-            if (!(p_buddy & mask))
-                Pd::kern.Space_mem::insert (Pd::kern.quota, v_buddy + i * PAGE_SIZE, mem_log - 12, Hpt::HPT_NX | Hpt::HPT_G | Hpt::HPT_W | Hpt::HPT_P, p_buddy);
+        if (region_start & mask) {
+            uint64 const add = mask_size - (region_start & mask);
+            if (region_size >= add) {
+                region_size  -= add;
+                region_start += add;
+            } else
+                region_size = 0;
         }
 
-        memset(reinterpret_cast<void *>(v_buddy), 0, static_cast<mword>(buddy_size));
+        mword const buddy_start = static_cast<mword>(region_start);
 
-        /* allocate new buddy */
-        new (Pd::kern.quota) Buddy(buddy_start, v_buddy, v_buddy, static_cast<mword>(buddy_size));
+        /* limit to virtual available memory */
+        mword const v_buddy = reinterpret_cast<mword>(&_mempool_e) + (buddy_start - mhv_end);
 
-        mem.addr = buddy_start;
-        mem.size = buddy_size;
-        mem.type = Hip_mem::HYPERVISOR;
+        if ((buddy_start - mhv_end > ~0ul - reinterpret_cast<mword>(&_mempool_e) + 1) || v_buddy >= BUDDY_V_MAX)
+            return;
 
-        memory_allocated += buddy_size;
-    });
+        if (v_buddy + region_size >= BUDDY_V_MAX)
+            region_size = (BUDDY_V_MAX - v_buddy);
+
+        uint64 const buddy_size = min((system_mem - memory_allocated + mask_size) & ~mask,
+                                      region_size) & ~mask;
+
+        if (buddy_size) {
+            hg.with_mem_desc([&](auto &mem) {
+
+                for (unsigned i = 0; i < (buddy_size / PAGE_SIZE); i++) {
+                    Paddr const p_buddy = buddy_start + i * PAGE_SIZE;
+                    Pd::kern.Space_mem::delreg(Pd::kern.quota, Pd::kern.mdb_cache, p_buddy);
+
+                    if (!(p_buddy & mask))
+                        Pd::kern.Space_mem::insert (Pd::kern.quota, v_buddy + i * PAGE_SIZE, mem_log - 12, Hpt::HPT_NX | Hpt::HPT_G | Hpt::HPT_W | Hpt::HPT_P, p_buddy);
+                }
+
+                memset(reinterpret_cast<void *>(v_buddy), 0, static_cast<mword>(buddy_size));
+
+                /* allocate new buddy */
+                new (Pd::kern.quota) Buddy(buddy_start, v_buddy, v_buddy, static_cast<mword>(buddy_size));
+
+                mem.addr = buddy_start;
+                mem.size = buddy_size;
+                mem.type = Hip_mem::HYPERVISOR;
+
+                memory_allocated += buddy_size;
+            });
+        }
+
+        if (region_alt_end) {
+            region_start = region_alt_start;
+            region_end   = region_alt_end;
+            region_alt_start = 0;
+            region_alt_end   = 0;
+
+            if (!buddy_size || memory_allocated < system_mem)
+                retry ++;
+        }
+    }
 }
