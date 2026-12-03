@@ -68,9 +68,20 @@ Buddy::Buddy (mword phys, mword virt, mword f_addr, size_t size)
     // Allocate block-index storage
     size -= size / (PAGE_SIZE + sizeof *index) * sizeof *index;
     size &= ~PAGE_MASK;
-    min_idx = page_to_index (virt);
-    max_idx = page_to_index (virt + size);
-    index = reinterpret_cast<Block *>(virt + size) - min_idx;
+
+    auto calc_index = [&] {
+        min_idx = page_to_index (virt);
+        max_idx = page_to_index (virt + size);
+        index = reinterpret_cast<Block *>(virt + size) - min_idx;
+    };
+
+    calc_index();
+
+    /* sanitize to avoid last Block overlap with head */
+    while (mword(index_to_block(max_idx - 1)) + sizeof(Block) > mword(head)) {
+        size -= PAGE_SIZE;
+        calc_index();
+    }
 
     for (unsigned i = 0; i < order; i++)
         head[i].next = head[i].prev = head + i;
