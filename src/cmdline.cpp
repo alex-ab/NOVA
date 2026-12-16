@@ -116,13 +116,15 @@ void Cmdline::init (char const * line)
             if (strmatch (map[i].arg, arg, len))
                 *map[i].ptr = true;
 
-            if (map[i].ptr && strmatch(map[i].arg, "serial", len)) {
-                auto arg_next = get_arg (&line, len);
+            if (*map[i].ptr && strmatch(map[i].arg, "serial", len)) {
+                unsigned len_port { };
+                auto line_port = line;
+                auto arg_next = get_arg (&line_port, len_port);
 
-                if (len > 2 && strmatch("0x", arg_next, 2)) {
+                if (len_port > 2 && strmatch("0x", arg_next, 2)) {
                     uint16 value { };
 
-                    for (auto j = len - 1, step = 0u; i > 2 && step < 16; j--, step += 4) {
+                    for (auto j = len_port - 1, step = 0u; i > 2 && step < 16; j--, step += 4) {
                         auto val = str_to_hex(arg_next[j]);
                         if (val > 15) continue;
 
@@ -130,7 +132,6 @@ void Cmdline::init (char const * line)
                     }
 
                     Cmdline::serial_ioport = value;
-                    arg = arg_next;
                 }
             }
         }
